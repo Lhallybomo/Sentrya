@@ -1,0 +1,10 @@
+{
+  "name": "Remix SENTRYA",
+  "description": "Sentrya (SafeRoute NG) is a Nigeria-wide travel safety, navigation, live state alerts, multi-transport comparison, safe hotels, and ride-hailing platform.",
+  "requestFramePermissions": [
+    "geolocation"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
