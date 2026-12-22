@@ -27,20 +27,70 @@ interface WakeLockSentinelLike {
   release: () => Promise<void>;
 }
 
+export type VoiceSosSensitivity = 'strict' | 'balanced' | 'sensitive';
+
 interface UseVoiceSosTriggerOptions {
   enabled: boolean;
   phrase: string;
+  sensitivity?: VoiceSosSensitivity;
+  testMode?: boolean;
   onTrigger: (matchedTranscript: string) => void;
+  onTestMatch?: (matchedTranscript: string) => void;
 }
 
-export function useVoiceSosTrigger({ enabled, phrase, onTrigger }: UseVoiceSosTriggerOptions) {
+function normalizeWords(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+function matchesSecretPhrase(
+  cleaned: string,
+  combined: string,
+  rawTarget: string,
+  sensitivity: VoiceSosSensitivity,
+  isFinalResult: boolean,
+): boolean {
+  const target = rawTarget.trim().toLowerCase();
+  if (target.length < 2) return false;
+  if (sensitivity === 'strict') {
+    if (!isFinalResult) return false;
+    const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`\\b${escaped}\\b`, 'i').test(cleaned) || new RegExp(`\\b${escaped}\\b`, 'i').test(combined);
+  }
+  if (sensitivity === 'sensitive') {
+    if (cleaned.includes(target) || combined.includes(target)) return true;
+    const targetWords = normalizeWords(target);
+    if (targetWords.length < 2) return false;
+    const spokenSet = new Set(normalizeWords(combined));
+    const hits = targetWords.filter((w) => spokenSet.has(w)).length;
+    const needed = targetWords.length >= 3 ? Math.ceil(targetWords.length * 0.75) : targetWords.length;
+    return hits >= needed;
+  }
+  return cleaned.includes(target) || combined.includes(target);
+}
+
+export function useVoiceSosTrigger({
+  enabled,
+  phrase,
+  sensitivity = 'balanced',
+  testMode = false,
+  onTrigger,
+  onTestMatch,
+}: UseVoiceSosTriggerOptions) {
   const [isListening, setIsListening] = useState(false);
   const [wakeLockActive, setWakeLockActive] = useState(false);
   const [lastTranscript, setLastTranscript] = useState('');
+  const [lastTestMatch, setLastTestMatch] = useState<{ transcript: string; at: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const onTriggerRef = useRef(onTrigger);
+  const onTestMatchRef = useRef(onTestMatch);
   const phraseRef = useRef(phrase);
+  const sensitivityRef = useRef<VoiceSosSensitivity>(sensitivity);
+  const testModeRef = useRef(testMode);
   const lastTriggerAtRef = useRef(0);
   const rollingTranscriptRef = useRef('');
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
@@ -48,8 +98,11 @@ export function useVoiceSosTrigger({ enabled, phrase, onTrigger }: UseVoiceSosTr
 
   useEffect(() => {
     onTriggerRef.current = onTrigger;
+    onTestMatchRef.current = onTestMatch;
     phraseRef.current = phrase;
-  }, [onTrigger, phrase]);
+    sensitivityRef.current = sensitivity;
+    testModeRef.current = testMode;
+  }, [onTrigger, onTestMatch, phrase, sensitivity, testMode]);
 
   const SpeechRecognitionCtor =
     typeof window !== 'undefined'
@@ -114,7 +167,9 @@ export function useVoiceSosTrigger({ enabled, phrase, onTrigger }: UseVoiceSosTr
 
         rec.onresult = (ev) => {
           let chunk = '';
+          let hasFinal = false;
           for (let i = ev.resultIndex; i < ev.results.length; i++) {
+            if (ev.results[i]?.isFinal) hasFinal = true;
             chunk += ` ${ev.results[i][0]?.transcript ?? ''}`;
           }
           const cleaned = chunk.trim().toLowerCase();
@@ -123,13 +178,17 @@ export function useVoiceSosTrigger({ enabled, phrase, onTrigger }: UseVoiceSosTr
           rollingTranscriptRef.current = combined;
           setLastTranscript(cleaned.slice(-80));
 
-          const target = phraseRef.current.trim().toLowerCase();
-          if (target.length >= 2 && (cleaned.includes(target) || combined.includes(target))) {
+          if (matchesSecretPhrase(cleaned, combined, phraseRef.current, sensitivityRef.current, hasFinal)) {
             const now = Date.now();
-            if (now - lastTriggerAtRef.current > 5000) {
+            if (now - lastTriggerAtRef.current > (testModeRef.current ? 2500 : 5000)) {
               lastTriggerAtRef.current = now;
               rollingTranscriptRef.current = '';
-              onTriggerRef.current(cleaned);
+              if (testModeRef.current) {
+                setLastTestMatch({ transcript: cleaned, at: now });
+                onTestMatchRef.current?.(cleaned);
+              } else {
+                onTriggerRef.current(cleaned);
+              }
             }
           }
         };
@@ -198,6 +257,7 @@ export function useVoiceSosTrigger({ enabled, phrase, onTrigger }: UseVoiceSosTr
     isListening,
     wakeLockActive,
     lastTranscript,
+    lastTestMatch,
     error,
   };
 }

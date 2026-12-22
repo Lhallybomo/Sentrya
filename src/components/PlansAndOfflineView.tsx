@@ -1,16 +1,22 @@
 import { useState } from 'react';
 import {
+  AlertCircle,
   Building2,
   Check,
   CloudOff,
+  FileKey2,
   PhoneCall,
   RotateCcw,
   ShieldCheck,
+  Smartphone,
   Sparkles,
   Wifi,
 } from 'lucide-react';
 import type { AlertCacheMeta, IncidentRecord } from '../types';
 import { SentryaLogo } from './SentryaLogo';
+import { AuditDecryptPanel } from './AuditDecryptModal';
+import { PWAInstallButton } from './PWAInstallButton';
+import { getPlatformCapabilities } from '../lib/platform';
 import { MAJOR_HIGHWAYS, formatNgn } from '../lib/nigeria';
 
 const WATCHTOWER_HERO = '/src/assets/images/sentrya_watchtower_hero_1797926764948.jpg';
@@ -24,6 +30,7 @@ interface PlansAndOfflineViewProps {
   userEmail?: string;
   onNotify: (message: string, tone?: 'info' | 'warning' | 'success') => void;
   onReplayIntro?: () => void;
+  onReplayAuditTrail?: (trail: Array<{ lat: number; lng: number; timestamp: number }>, label: string) => void;
 }
 
 const EMERGENCY_CONTACTS = [
@@ -42,6 +49,7 @@ export function PlansAndOfflineView({
   userEmail,
   onNotify,
   onReplayIntro,
+  onReplayAuditTrail,
 }: PlansAndOfflineViewProps) {
   const [billingCycle, setBillingCycle] = useState<'monthly' | 'annual'>('monthly');
   const [selectedTier, setSelectedTier] = useState<'pro' | 'b2b'>('pro');
@@ -96,7 +104,7 @@ export function PlansAndOfflineView({
   }
 
   return (
-    <div className="max-w-6xl mx-auto px-4 sm:px-6 py-6 pb-24 space-y-8">
+    <div className="max-w-6xl mx-auto px-4 sm:px-6 py-5 pb-20 space-y-6">
       {/* Cinematic Watchtower Banner + Live Offline Readiness Ring */}
       <section className="relative rounded-3xl overflow-hidden bg-slate-950 text-white border border-slate-800">
         <img
@@ -511,6 +519,104 @@ export function PlansAndOfflineView({
           })}
         </div>
       </section>
+
+      {/* Encrypted Emergency Audit Reader & Map Replay */}
+      <section className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
+        <div className="flex items-start justify-between gap-3">
+          <div className="space-y-0.5">
+            <h2 className="font-display text-lg font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
+              <FileKey2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <span>Encrypted Emergency Audit Reader</span>
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Upload any exported <span className="font-mono">sentrya-encrypted-audit-*.json</span> file to decrypt locally, inspect emergency events, and replay the GPS trail on the map.
+            </p>
+          </div>
+        </div>
+        <AuditDecryptPanel
+          onReplayOnMap={(trail, label) => {
+            if (onReplayAuditTrail) {
+              onReplayAuditTrail(trail, label);
+            } else {
+              onNotify(`Unlocked ${trail.length} GPS point(s) from ${label}.`, 'success');
+            }
+          }}
+        />
+      </section>
+
+      {/* PWA Capabilities & Honest Browser Limitations */}
+      {(() => {
+        const caps = getPlatformCapabilities();
+        const items = [
+          {
+            label: 'Offline App Shell & Cached Alerts',
+            supported: caps.serviceWorker,
+            note: 'Service worker caches core UI and last fetched safety data for low-signal roads.',
+          },
+          {
+            label: 'Foreground GPS & Encrypted Local Audit',
+            supported: caps.geolocation && caps.webCrypto,
+            note: 'Works while Sentrya is open with screen awake; OS suspends GPS when closed.',
+          },
+          {
+            label: 'One-Tap Emergency Calls & SMS Composer',
+            supported: caps.smsUriHandoff,
+            note: 'Opens your phone dialer (112/122/767) or pre-filled SMS app; you tap Send.',
+          },
+          {
+            label: 'Silent Background SMS & Killed-App GPS',
+            supported: caps.silentBackgroundSms && caps.backgroundGps,
+            note: 'Restricted by mobile browsers. Planned for a future native / Capacitor release.',
+          },
+        ];
+        return (
+          <section className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <h2 className="font-display text-lg font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
+                  <Smartphone className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <span>PWA Install & Device Capabilities</span>
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Running as{' '}
+                  <span className="font-semibold text-slate-800 dark:text-slate-200">
+                    {caps.runtime === 'pwa'
+                      ? 'Installed Standalone PWA'
+                      : caps.runtime === 'capacitor'
+                        ? 'Native App Wrapper'
+                        : 'Mobile / Desktop Web Browser'}
+                  </span>
+                  . Honest status of what browsers support today vs. future native Android/iOS builds.
+                </p>
+              </div>
+              <div className="shrink-0 w-full sm:w-auto">
+                <PWAInstallButton compact />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+              {items.map((item) => (
+                <div
+                  key={item.label}
+                  className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 p-3 flex items-start gap-2.5"
+                >
+                  {item.supported ? (
+                    <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                  )}
+                  <div className="space-y-0.5 min-w-0">
+                    <p className="font-bold text-slate-900 dark:text-white">{item.label}</p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
+                      {item.note}
+                    </p>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        );
+      })()}
 
       {onReplayIntro && (
         <div className="pt-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">

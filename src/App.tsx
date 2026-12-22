@@ -27,7 +27,12 @@ import { TripCheckinModal, PublicTripTracker } from './components/TripCheckinMod
 import { ModerationDrawer } from './components/ModerationDrawer';
 import { AuthModal } from './components/AuthModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { SosModal, type AutoSmsAlertState, type EmergencySettingsState } from './components/SosModal';
+import {
+  SosModal,
+  type ArrivalCheckinTimerState,
+  type AutoSmsAlertState,
+  type EmergencySettingsState,
+} from './components/SosModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { useVoiceSosTrigger } from './hooks/useVoiceSosTrigger';
 import { useTripMonitor } from './hooks/useTripMonitor';
@@ -74,6 +79,10 @@ export default function App() {
 
   const [showOnboarding, setShowOnboarding] = useState(() => {
     if (publicTrackToken) return false;
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('action') === 'sos' || params.get('tab')) return false;
+    }
     try {
       return localStorage.getItem('sentrya_onboarding_done') !== '1';
     } catch {
@@ -92,7 +101,12 @@ export default function App() {
   });
 
   const [quotaExceeded, setQuotaExceeded] = useState(false);
-  const [activeTab, setActiveTab] = useState<AppTab>('map');
+  const [activeTab, setActiveTab] = useState<AppTab>(() => {
+    if (typeof window === 'undefined') return 'map';
+    const tab = new URLSearchParams(window.location.search).get('tab');
+    const allowed: AppTab[] = ['map', 'alerts', 'travel', 'rides', 'hotels', 'plans'];
+    return tab && allowed.includes(tab as AppTab) ? (tab as AppTab) : 'map';
+  });
   const [selectedState, setSelectedState] = useState('All Nigeria');
   const [focusCoords, setFocusCoords] = useState<{ lat: number; lng: number; zoom?: number } | null>(
     null,
@@ -102,7 +116,10 @@ export default function App() {
     { lat: number; lng: number } | undefined
   >(undefined);
   const [authOpen, setAuthOpen] = useState(false);
-  const [sosOpen, setSosOpen] = useState(false);
+  const [sosOpen, setSosOpen] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('action') === 'sos';
+  });
   const [checkinOpen, setCheckinOpen] = useState(false);
   const [moderationOpen, setModerationOpen] = useState(false);
   const [activeCheckin, setActiveCheckin] = useState<TripCheckinRecord | null>(null);
@@ -183,25 +200,58 @@ export default function App() {
       return 0;
     }
   });
+  const [voiceTestMode, setVoiceTestMode] = useState(false);
+  const [auditReplay, setAuditReplay] = useState<{
+    trail: Array<{ lat: number; lng: number; timestamp: number }>;
+    label: string;
+  } | null>(null);
+  const [arrivalCheckin, setArrivalCheckin] = useState<ArrivalCheckinTimerState | null>(() => {
+    try {
+      const raw = localStorage.getItem('sentrya_arrival_checkin_v1');
+      return raw ? (JSON.parse(raw) as ArrivalCheckinTimerState) : null;
+    } catch {
+      return null;
+    }
+  });
   const [emergencySettings, setEmergencySettings] = useState<EmergencySettingsState>(() => {
     const defaults: EmergencySettingsState = {
       voiceEnabled: false,
       voicePhrase: 'emerald sky',
+      voiceSensitivity: 'balanced',
       proximityEnabled: true,
       proximityRadiusKm: 5,
       tripMonitorEnabled: false,
       deviationKm: 1.2,
       stopAlertMinutes: 3,
       autoSosOnAnomaly: true,
+      autoEscalateOnMissedCheckin: true,
       emergencyContactName: '',
       emergencyContactPhone: '',
+      trustedContacts: [],
       autoSmsOnVoiceSos: true,
       autoSmsOnOffline: true,
       offlineGpsGuardEnabled: true,
     };
     try {
       const raw = localStorage.getItem('sentrya_emergency_settings');
-      return raw ? { ...defaults, ...(JSON.parse(raw) as Partial<EmergencySettingsState>) } : defaults;
+      if (!raw) return defaults;
+      const merged = { ...defaults, ...(JSON.parse(raw) as Partial<EmergencySettingsState>) };
+      // Auto-migrate legacy single contact into Priority #1 of trustedContacts
+      if (
+        (!Array.isArray(merged.trustedContacts) || merged.trustedContacts.length === 0) &&
+        merged.emergencyContactPhone?.trim()
+      ) {
+        merged.trustedContacts = [
+          {
+            id: 'tc_migrated_1',
+            name: merged.emergencyContactName?.trim() || 'Emergency Contact',
+            phone: merged.emergencyContactPhone.trim(),
+            relationship: 'Primary',
+            priority: 1,
+          },
+        ];
+      }
+      return merged;
     } catch {
       return defaults;
     }
@@ -644,10 +694,15 @@ export default function App() {
     return () => navigator.geolocation.clearWatch(watchId);
   }, [shouldTrackGps]);
 
-  // Hands-free secret voice phrase SOS trigger — immediately sends message & SMS
+  // Hands-free secret voice phrase SOS trigger — immediately sends message & SMS (unless in Safe Test Mode)
   const voiceStatus = useVoiceSosTrigger({
     enabled: !publicTrackToken && emergencySettings.voiceEnabled,
     phrase: emergencySettings.voicePhrase,
+    sensitivity: emergencySettings.voiceSensitivity ?? 'balanced',
+    testMode: voiceTestMode,
+    onTestMatch: (transcript) => {
+      showToast(`Voice test matched “${transcript}” — no SOS sent.`, 'success');
+    },
     onTrigger: (transcript) => {
       playEmergencyAlertTone();
       setTriggeredByVoice(transcript);
@@ -661,6 +716,45 @@ export default function App() {
       showToast('Secret voice phrase detected — emergency message & SMS dispatched!', 'warning');
     },
   });
+
+  // Persist scheduled arrival check-in timer & auto-escalate if overdue
+  const saveArrivalCheckin = useCallback((next: ArrivalCheckinTimerState | null) => {
+    setArrivalCheckin(next);
+    try {
+      if (next) {
+        localStorage.setItem('sentrya_arrival_checkin_v1', JSON.stringify(next));
+      } else {
+        localStorage.removeItem('sentrya_arrival_checkin_v1');
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!arrivalCheckin || arrivalCheckin.escalated || publicTrackToken) return;
+    const id = window.setInterval(() => {
+      if (Date.now() >= arrivalCheckin.targetTime) {
+        const escalatedState: ArrivalCheckinTimerState = { ...arrivalCheckin, escalated: true };
+        saveArrivalCheckin(escalatedState);
+        playEmergencyAlertTone();
+        void sendSafetyNotification(
+          'Missed Arrival Check-In!',
+          `Timer expired for "${arrivalCheckin.label}". Open SOS to notify your Trusted Circle.`,
+          { tag: 'sentrya-arrival-overdue', urgent: true },
+        );
+        showToast(`Missed arrival check-in: "${arrivalCheckin.label}"`, 'warning');
+        setSosOpen(true);
+        if (emergencySettingsRef.current.autoEscalateOnMissedCheckin ?? true) {
+          triggerImmediateEmergencySms('offline_drop', true);
+          if (activeCheckinRef.current && activeCheckinRef.current.status !== 'safe_arrived') {
+            void pushCheckinSos(`Missed scheduled arrival check-in: ${arrivalCheckin.label}`);
+          }
+        }
+      }
+    }, 2000);
+    return () => window.clearInterval(id);
+  }, [arrivalCheckin, publicTrackToken, saveArrivalCheckin, showToast, triggerImmediateEmergencySms]);
 
   // Planned route path for intelligent trip monitor
   const plannedMonitorPath = useMemo(() => {
@@ -899,14 +993,24 @@ export default function App() {
         // ignore
       }
     };
+    const onSwOfflineReady = () => {
+      showToast('Sentrya is cached and ready for offline access.', 'success');
+    };
+    const onSwUpdate = () => {
+      showToast('A newer version of Sentrya is ready — reload anytime to update.', 'info');
+    };
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
     window.addEventListener('sentrya-offline-queue-changed', onQueueChanged);
+    window.addEventListener('sentrya-sw-offline-ready', onSwOfflineReady);
+    window.addEventListener('sentrya-sw-update-available', onSwUpdate);
     if (navigator.onLine) void flushOfflineQueue();
     return () => {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('sentrya-offline-queue-changed', onQueueChanged);
+      window.removeEventListener('sentrya-sw-offline-ready', onSwOfflineReady);
+      window.removeEventListener('sentrya-sw-update-available', onSwUpdate);
     };
   }, [flushOfflineQueue, triggerImmediateEmergencySms, showToast]);
 
@@ -1205,7 +1309,7 @@ export default function App() {
   return (
     <ErrorBoundary>
       <APIProvider apiKey={MAPS_API_KEY} language="en" region="NG" libraries={['marker', 'places', 'routes']}>
-      <div className="h-screen w-screen flex flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+      <div className="h-dvh w-full flex flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
         {/* Demo Key Quota Banner (top-level so it persists across tab switches) */}
         {quotaExceeded && (
           <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
@@ -1230,7 +1334,7 @@ export default function App() {
         )}
 
         {/* Compact Top Bar */}
-        <header className="h-14 shrink-0 px-3 sm:px-5 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md flex items-center justify-between gap-4 z-30">
+        <header className="min-h-14 pt-safe shrink-0 px-3 sm:px-5 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md flex items-center justify-between gap-4 z-30">
           <div className="flex items-center gap-6 min-w-0">
             <button
               type="button"
@@ -1327,23 +1431,23 @@ export default function App() {
         {/* Main Workspace */}
         <main className="flex-1 flex flex-col min-h-0 relative overflow-hidden">
           {tripMonitor.activeAlert && (
-            <div className="bg-rose-600 text-white px-4 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2 shrink-0 z-30">
+            <div className="fixed top-20 right-3 z-40 max-w-sm rounded-2xl bg-rose-600 text-white shadow-2xl border border-rose-400/50 p-3.5 text-xs space-y-2.5">
               <div>
-                <span className="font-extrabold">{tripMonitor.activeAlert.title}:</span>{' '}
-                <span>{tripMonitor.activeAlert.message}</span>
+                <p className="font-extrabold leading-tight">{tripMonitor.activeAlert.title}</p>
+                <p className="text-rose-100 mt-0.5 leading-snug">{tripMonitor.activeAlert.message}</p>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={() => setSosOpen(true)}
-                  className="rounded-lg bg-white text-rose-700 px-2.5 py-1 text-[11px] font-bold whitespace-nowrap"
+                  className="flex-1 rounded-xl bg-white text-rose-700 px-3 py-1.5 text-[11px] font-bold whitespace-nowrap"
                 >
-                  Open SOS
+                  Open SOS Drawer
                 </button>
                 <button
                   type="button"
                   onClick={tripMonitor.clearAlert}
-                  className="rounded-lg border border-white/40 px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap"
+                  className="rounded-xl border border-white/40 px-3 py-1.5 text-[11px] font-semibold whitespace-nowrap"
                 >
                   I’m Safe
                 </button>
@@ -1399,6 +1503,9 @@ export default function App() {
               onTriggerOfflinePanic={handleInstantOfflinePanic}
               onClearPanicBanner={() => setLastPanicAt(null)}
               onOpenSosModal={() => setSosOpen(true)}
+              auditReplayTrail={auditReplay?.trail ?? null}
+              auditReplayLabel={auditReplay?.label ?? null}
+              onClearAuditReplay={() => setAuditReplay(null)}
             />
           )}
 
@@ -1513,6 +1620,11 @@ export default function App() {
                 userEmail={firebaseUser?.email || undefined}
                 onNotify={showToast}
                 onReplayIntro={handleReplayIntro}
+                onReplayAuditTrail={(trail, label) => {
+                  setAuditReplay({ trail, label });
+                  setActiveTab('map');
+                  showToast(`Replaying ${trail.length} GPS point(s) on map.`, 'success');
+                }}
               />
             </div>
           )}
@@ -1609,6 +1721,30 @@ export default function App() {
           settings={emergencySettings}
           onUpdateSettings={updateEmergencySettings}
           voiceStatus={voiceStatus}
+          voiceTestMode={voiceTestMode}
+          onToggleVoiceTestMode={setVoiceTestMode}
+          arrivalCheckin={arrivalCheckin}
+          onStartArrivalCheckin={(minutes, label) => {
+            saveArrivalCheckin({
+              label,
+              targetTime: Date.now() + minutes * 60_000,
+              escalated: false,
+            });
+            showToast(`Arrival check-in timer set for ${minutes} min.`, 'success');
+          }}
+          onCancelArrivalCheckin={() => {
+            saveArrivalCheckin(null);
+            showToast('Arrival check-in timer cancelled.', 'info');
+          }}
+          onCompleteArrivalCheckin={() => {
+            saveArrivalCheckin(null);
+            showToast('Marked safe — arrival check-in cleared!', 'success');
+          }}
+          onReplayAuditTrail={(trail, label) => {
+            setAuditReplay({ trail, label });
+            setActiveTab('map');
+            showToast(`Replaying ${trail.length} GPS point(s) on map.`, 'success');
+          }}
           triggeredByVoice={triggeredByVoice}
           onClearVoiceTrigger={() => setTriggeredByVoice(null)}
           pendingOfflineCount={pendingOfflineCount}

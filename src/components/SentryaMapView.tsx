@@ -13,6 +13,7 @@ import {
   CarFront,
   ChevronDown,
   ChevronUp,
+  Clock,
   LocateFixed,
   Lock,
   Navigation,
@@ -79,6 +80,79 @@ interface SentryaMapViewProps {
   onTriggerOfflinePanic?: () => void;
   onClearPanicBanner?: () => void;
   onOpenSosModal?: () => void;
+  auditReplayTrail?: Array<{ lat: number; lng: number; timestamp: number }> | null;
+  auditReplayLabel?: string | null;
+  onClearAuditReplay?: () => void;
+}
+
+interface CachedHighwayForecast {
+  highways: Array<{
+    id: 'lagos-ibadan' | 'abuja-kaduna' | 'east-west' | 'benin-ore';
+    name: string;
+    peakWindowWat: string;
+    safestWindowWat: string;
+    peakRiskScore: number;
+    avgRiskScore: number;
+    recommendedMode: string;
+  }>;
+  hourlyPoints: Array<{
+    hourWat: string;
+    lagosIbadan: number;
+    abujaKaduna: number;
+    eastWest: number;
+    beninOre: number;
+  }>;
+}
+
+function AuditReplayOverlay({
+  trail,
+}: {
+  trail: Array<{ lat: number; lng: number; timestamp: number }> | null | undefined;
+}) {
+  const map = useMap();
+  const polyRef = useRef<google.maps.Polyline | null>(null);
+
+  useEffect(() => {
+    if (polyRef.current) {
+      polyRef.current.setMap(null);
+      polyRef.current = null;
+    }
+    if (!map || !trail || trail.length === 0) return;
+
+    const path = trail.map((p) => ({ lat: p.lat, lng: p.lng }));
+    if (path.length >= 2) {
+      polyRef.current = new google.maps.Polyline({
+        path,
+        map,
+        geodesic: true,
+        strokeColor: '#10b981',
+        strokeOpacity: 0.9,
+        strokeWeight: 4,
+        icons: [
+          {
+            icon: { path: google.maps.SymbolPath.FORWARD_CLOSED_ARROW, scale: 2.5, strokeColor: '#059669' },
+            offset: '50%',
+            repeat: '120px',
+          },
+        ],
+      });
+      const bounds = new google.maps.LatLngBounds();
+      path.forEach((pt) => bounds.extend(pt));
+      map.fitBounds(bounds, 72);
+    } else {
+      map.panTo(path[0]);
+      map.setZoom(14);
+    }
+
+    return () => {
+      if (polyRef.current) {
+        polyRef.current.setMap(null);
+        polyRef.current = null;
+      }
+    };
+  }, [map, trail]);
+
+  return null;
 }
 
 function HighwayCorridorsOverlay({ visible }: { visible: boolean }) {
@@ -407,6 +481,9 @@ export function SentryaMapView({
   onTriggerOfflinePanic,
   onClearPanicBanner,
   onOpenSosModal,
+  auditReplayTrail = null,
+  auditReplayLabel = null,
+  onClearAuditReplay,
 }: SentryaMapViewProps) {
   const [searchValue, setSearchValue] = useState('');
   const [userLocation, setUserLocation] = useState<{ lat: number; lng: number } | null>(null);
@@ -422,6 +499,70 @@ export function SentryaMapView({
   const [selectedHotel, setSelectedHotel] = useState<HotelRecord | null>(null);
   const [locating, setLocating] = useState(false);
   const [geoMessage, setGeoMessage] = useState<string | null>(null);
+  const [highwayForecast, setHighwayForecast] = useState<CachedHighwayForecast | null>(() => {
+    try {
+      const raw = localStorage.getItem('sentrya_highway_forecast_v1');
+      return raw ? (JSON.parse(raw) as CachedHighwayForecast) : null;
+    } catch {
+      return null;
+    }
+  });
+
+  // Silently hydrate AI highway forecast once when planning a route if not cached yet
+  useEffect(() => {
+    if (!destination || highwayForecast || isOffline) return;
+    let cancelled = false;
+    fetch('/api/threats/highway-forecast', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ force: false }),
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data && Array.isArray(data.highways) && Array.isArray(data.hourlyPoints)) {
+          setHighwayForecast(data as CachedHighwayForecast);
+          try {
+            localStorage.setItem('sentrya_highway_forecast_v1', JSON.stringify(data));
+          } catch {
+            // ignore storage errors
+          }
+        }
+      })
+      .catch(() => {
+        // silent fail — corridor risk index still works from local incident records
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [destination, highwayForecast, isOffline]);
+
+  const routeRiskWindow = useMemo(() => {
+    if (!destination || !highwayForecast) return null;
+    const text = `${destination.label} ${selectedState}`.toLowerCase();
+    const matchRules: Array<{
+      id: 'lagos-ibadan' | 'abuja-kaduna' | 'east-west' | 'benin-ore';
+      key: 'lagosIbadan' | 'abujaKaduna' | 'eastWest' | 'beninOre';
+      keywords: string[];
+    }> = [
+      { id: 'abuja-kaduna', key: 'abujaKaduna', keywords: ['kaduna', 'abuja', 'zaria', 'fct', 'niger'] },
+      { id: 'lagos-ibadan', key: 'lagosIbadan', keywords: ['ibadan', 'oyo', 'ogun', 'sagamu', 'lagos'] },
+      { id: 'benin-ore', key: 'beninOre', keywords: ['benin', 'edo', 'ore', 'ondo', 'akure'] },
+      { id: 'east-west', key: 'eastWest', keywords: ['port harcourt', 'rivers', 'warri', 'delta', 'bayelsa', 'yenagoa'] },
+    ];
+    const matched = matchRules.find((r) => r.keywords.some((kw) => text.includes(kw)));
+    if (!matched) return null;
+    const hw = highwayForecast.highways.find((h) => h.id === matched.id);
+    if (!hw) return null;
+    const watHour = (new Date().getUTCHours() + 1) % 24;
+    const slot = `${String(Math.floor(watHour / 2) * 2).padStart(2, '0')}:00`;
+    const pt = highwayForecast.hourlyPoints.find((p) => p.hourWat === slot);
+    const currentScore = pt ? pt[matched.key] : hw.avgRiskScore;
+    return {
+      ...hw,
+      currentSlot: slot,
+      currentScore,
+    };
+  }, [destination, highwayForecast, selectedState]);
 
   useEffect(() => {
     if (!presetDestination) return;
@@ -520,7 +661,26 @@ export function SentryaMapView({
           }
           fallbackState={selectedState}
         />
-        <HighwayCorridorsOverlay visible={selectedState === 'All Nigeria' && !destination} />
+        <HighwayCorridorsOverlay visible={selectedState === 'All Nigeria' && !destination && !auditReplayTrail} />
+        <AuditReplayOverlay trail={auditReplayTrail} />
+        {auditReplayTrail && auditReplayTrail.length > 0 && (
+          <>
+            <AdvancedMarker position={{ lat: auditReplayTrail[0].lat, lng: auditReplayTrail[0].lng }} title="Replay Start">
+              <Pin background="#059669" borderColor="#ffffff" glyphColor="#ffffff" scale={0.9} />
+            </AdvancedMarker>
+            {auditReplayTrail.length > 1 && (
+              <AdvancedMarker
+                position={{
+                  lat: auditReplayTrail[auditReplayTrail.length - 1].lat,
+                  lng: auditReplayTrail[auditReplayTrail.length - 1].lng,
+                }}
+                title="Replay End"
+              >
+                <Pin background="#e11d48" borderColor="#ffffff" glyphColor="#ffffff" scale={0.9} />
+              </AdvancedMarker>
+            )}
+          </>
+        )}
         <RouteCalculatorOverlay
           origin={destination ? routeOrigin : null}
           destination={destination ? { lat: destination.lat, lng: destination.lng } : null}
@@ -849,6 +1009,27 @@ export function SentryaMapView({
         </div>
       )}
 
+      {auditReplayTrail && auditReplayTrail.length > 0 && (
+        <div className="absolute top-16 left-3 z-20 rounded-2xl bg-slate-900/95 text-white border border-emerald-500/50 shadow-xl px-3.5 py-2 flex items-center gap-3 text-xs backdrop-blur-md">
+          <div className="min-w-0">
+            <p className="font-bold text-emerald-400 leading-tight">Audit Trail Replay</p>
+            <p className="text-[11px] text-slate-300 truncate max-w-[200px]">
+              {auditReplayLabel || 'Exported GPS trail'} · {auditReplayTrail.length} pts
+            </p>
+          </div>
+          {onClearAuditReplay && (
+            <button
+              type="button"
+              onClick={onClearAuditReplay}
+              className="p-1 rounded-lg hover:bg-white/10 text-slate-300"
+              aria-label="Clear audit trail replay"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Bottom Collapsible Drawer: keeps the map calm & uncluttered */}
       <div className="absolute bottom-3 left-3 right-3 z-20 max-w-xl lg:left-3">
         {destination ? (
@@ -953,6 +1134,31 @@ export function SentryaMapView({
                         Top alert: {selectedRouteSummary.topHazard.title} ({selectedRouteSummary.topHazard.distanceKm} km off route)
                       </p>
                     )}
+                  </div>
+                )}
+
+                {routeRiskWindow && (
+                  <div className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 p-2.5 text-[11px] space-y-1">
+                    <div className="flex items-center justify-between gap-2 font-bold text-slate-900 dark:text-white">
+                      <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                        <Clock className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                        <span className="truncate">{routeRiskWindow.name} Forecast</span>
+                      </span>
+                      <span
+                        className={`font-mono tabular-nums shrink-0 ${
+                          routeRiskWindow.currentScore >= 70
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : routeRiskWindow.currentScore >= 45
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : 'text-emerald-600 dark:text-emerald-400'
+                        }`}
+                      >
+                        Now ({routeRiskWindow.currentSlot}): {routeRiskWindow.currentScore}/100
+                      </span>
+                    </div>
+                    <p className="text-slate-600 dark:text-slate-300 leading-snug">
+                      Peak risk: <span className="font-semibold text-rose-600 dark:text-rose-400">{routeRiskWindow.peakWindowWat} WAT</span> · Safest: <span className="font-semibold text-emerald-600 dark:text-emerald-400">{routeRiskWindow.safestWindowWat} WAT</span> · Best mode: {routeRiskWindow.recommendedMode}
+                    </p>
                   </div>
                 )}
               </div>

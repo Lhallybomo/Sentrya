@@ -18,12 +18,40 @@ export default defineConfig(() => {
           name: 'Sentrya — Nigeria Safety & Travel',
           short_name: 'Sentrya',
           description:
-            'Offline-ready Nigeria travel safety, voice-activated SOS, trip monitoring, and proximity incident alerts.',
+            'Offline-ready Nigeria travel safety, route risk alerts, check-ins, and emergency SOS tools.',
+          lang: 'en-NG',
+          dir: 'ltr',
           theme_color: '#020617',
           background_color: '#020617',
           display: 'standalone',
+          orientation: 'portrait-primary',
           start_url: '/',
           scope: '/',
+          prefer_related_applications: false,
+          categories: ['travel', 'navigation', 'lifestyle'],
+          shortcuts: [
+            {
+              name: 'Emergency SOS',
+              short_name: 'SOS',
+              description: 'Open Sentrya Emergency SOS, numbers & trusted circle',
+              url: '/?action=sos',
+              icons: [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }],
+            },
+            {
+              name: 'Safety Alerts',
+              short_name: 'Alerts',
+              description: 'View cached and live Nigeria safety alerts',
+              url: '/?tab=alerts',
+              icons: [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }],
+            },
+            {
+              name: 'Travel & Routes',
+              short_name: 'Travel',
+              description: 'Check corridor safety and highway risk forecast',
+              url: '/?tab=travel',
+              icons: [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }],
+            },
+          ],
           icons: [
             {
               src: '/pwa-192x192.png',
@@ -46,10 +74,13 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          clientsClaim: true,
+          skipWaiting: true,
+          cleanupOutdatedCaches: true,
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/assets\//, /\.(?:png|jpg|jpeg|svg|webp|ico|json)$/i],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
@@ -70,7 +101,18 @@ export default defineConfig(() => {
               },
             },
             {
-              urlPattern: /\/api\/(bootstrap|incidents|alerts|hotels|travel-options)/i,
+              urlPattern: /\/src\/assets\/images\/.*\.(?:png|jpg|jpeg|webp)$/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'sentrya-images-cache',
+                expiration: { maxEntries: 30, maxAgeSeconds: 60 * 60 * 24 * 30 },
+                cacheableResponse: { statuses: [0, 200] },
+              },
+            },
+            {
+              urlPattern: ({ request, url }) =>
+                request.method === 'GET' &&
+                /\/api\/(bootstrap|incidents|alerts|hotels|travel-options)$/i.test(url.pathname),
               handler: 'NetworkFirst',
               options: {
                 cacheName: 'sentrya-api-cache',

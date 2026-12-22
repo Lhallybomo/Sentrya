@@ -1,44 +1,66 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Bell,
   Check,
+  Clock,
   Copy,
   Download,
+  FileKey2,
   LocateFixed,
   Lock,
+  MessageCircle,
   Mic,
   MicOff,
   Navigation,
   PhoneCall,
   Settings,
   ShieldAlert,
+  Volume2,
+  VolumeX,
   WifiOff,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   buildSmsHref,
+  buildWhatsAppHref,
   countPendingEncryptedBreadcrumbs,
   downloadEncryptedAuditExport,
   loadEncryptedBreadcrumbs,
+  sortTrustedContactsByPriority,
+  type TrustedContact,
 } from '../lib/offlineEmergency';
 import { findStateByName } from '../lib/nigeria';
 import { requestPushPermission, sendSafetyNotification } from '../lib/notifications';
+import type { VoiceSosSensitivity } from '../hooks/useVoiceSosTrigger';
+import { useEmergencySiren } from '../hooks/useEmergencySiren';
 import { PWAInstallButton } from './PWAInstallButton';
+import { TrustedCircleDispatch, TrustedCircleEditor } from './TrustedCircleSection';
+import { AuditDecryptModal } from './AuditDecryptModal';
 
 export interface EmergencySettingsState {
   voiceEnabled: boolean;
   voicePhrase: string;
+  voiceSensitivity: VoiceSosSensitivity;
   proximityEnabled: boolean;
   proximityRadiusKm: number;
   tripMonitorEnabled: boolean;
   deviationKm: number;
   stopAlertMinutes: number;
   autoSosOnAnomaly: boolean;
+  autoEscalateOnMissedCheckin: boolean;
   emergencyContactName: string;
   emergencyContactPhone: string;
+  trustedContacts: TrustedContact[];
   autoSmsOnVoiceSos: boolean;
   autoSmsOnOffline: boolean;
   offlineGpsGuardEnabled: boolean;
+}
+
+export interface ArrivalCheckinTimerState {
+  label: string;
+  targetTime: number;
+  escalated: boolean;
 }
 
 export interface AutoSmsAlertState {
@@ -62,8 +84,16 @@ interface SosModalProps {
     isListening: boolean;
     wakeLockActive: boolean;
     lastTranscript: string;
+    lastTestMatch?: { transcript: string; at: number } | null;
     error: string | null;
   };
+  voiceTestMode?: boolean;
+  onToggleVoiceTestMode?: (next: boolean) => void;
+  arrivalCheckin?: ArrivalCheckinTimerState | null;
+  onStartArrivalCheckin?: (minutes: number, label: string) => void;
+  onCancelArrivalCheckin?: () => void;
+  onCompleteArrivalCheckin?: () => void;
+  onReplayAuditTrail?: (trail: Array<{ lat: number; lng: number; timestamp: number }>, label: string) => void;
   triggeredByVoice?: string | null;
   onClearVoiceTrigger?: () => void;
   pendingOfflineCount: number;
@@ -93,6 +123,13 @@ export function SosModal({
   settings,
   onUpdateSettings,
   voiceStatus,
+  voiceTestMode = false,
+  onToggleVoiceTestMode,
+  arrivalCheckin,
+  onStartArrivalCheckin,
+  onCancelArrivalCheckin,
+  onCompleteArrivalCheckin,
+  onReplayAuditTrail,
   triggeredByVoice,
   onClearVoiceTrigger,
   pendingOfflineCount,
@@ -119,6 +156,18 @@ export function SosModal({
   const [exportPassphrase, setExportPassphrase] = useState('');
   const [exporting, setExporting] = useState(false);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const [decryptOpen, setDecryptOpen] = useState(false);
+  const [checkinMinutes, setCheckinMinutes] = useState(30);
+  const [checkinLabel, setCheckinLabel] = useState('');
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const siren = useEmergencySiren(isOpen);
+
+  useEffect(() => {
+    if (!isOpen || !arrivalCheckin) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [isOpen, arrivalCheckin]);
 
   if (!isOpen) return null;
 
@@ -150,11 +199,21 @@ export function SosModal({
     }
   };
 
+  const orderedContacts = sortTrustedContactsByPriority(settings.trustedContacts ?? []);
+  const primaryTrusted = orderedContacts[0];
   const fallback = findStateByName(selectedState) ?? { lat: 6.5244, lng: 3.3792 };
   const activeLat = coords?.lat ?? liveGps?.lat ?? fallback.lat;
   const activeLng = coords?.lng ?? liveGps?.lng ?? fallback.lng;
-  const targetPhone = settings.emergencyContactPhone.trim() || activeCheckinContact?.phone || '';
-  const targetName = settings.emergencyContactName.trim() || activeCheckinContact?.name || 'Emergency Contact';
+  const targetPhone =
+    primaryTrusted?.phone?.trim() ||
+    settings.emergencyContactPhone.trim() ||
+    activeCheckinContact?.phone ||
+    '';
+  const targetName =
+    primaryTrusted?.name?.trim() ||
+    settings.emergencyContactName.trim() ||
+    activeCheckinContact?.name ||
+    'Emergency Contact';
   const mapsLink = `https://maps.google.com/?q=${activeLat.toFixed(5)},${activeLng.toFixed(5)}`;
   const shareMessage =
     autoSmsAlert?.body ||
@@ -162,6 +221,19 @@ export function SosModal({
       selectedState === 'All Nigeria' ? 'Nigeria' : selectedState
     }. My location: ${mapsLink}`;
   const smsHref = buildSmsHref(targetPhone, shareMessage);
+  const waHref = buildWhatsAppHref(targetPhone, shareMessage);
+  const remainingSec = arrivalCheckin ? Math.max(0, Math.ceil((arrivalCheckin.targetTime - nowMs) / 1000)) : 0;
+  const countdownText = `${String(Math.floor(remainingSec / 60)).padStart(2, '0')}:${String(remainingSec % 60).padStart(2, '0')}`;
+
+  const handleTrustedContactsChange = (nextContacts: TrustedContact[]) => {
+    const sorted = sortTrustedContactsByPriority(nextContacts);
+    const primary = sorted[0];
+    onUpdateSettings({
+      trustedContacts: sorted,
+      emergencyContactName: primary?.name ?? '',
+      emergencyContactPhone: primary?.phone ?? '',
+    });
+  };
 
   const handleGetGps = () => {
     if (!navigator.geolocation) {
@@ -221,23 +293,42 @@ export function SosModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/75 backdrop-blur-sm p-0 sm:p-4">
+    <div
+      className={`fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 transition-colors duration-75 ${
+        siren.strobeOn
+          ? siren.strobePhase
+            ? 'bg-red-600/95'
+            : 'bg-white/95'
+          : 'bg-slate-950/75 backdrop-blur-sm'
+      }`}
+    >
       <div className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-900/70 shadow-2xl overflow-hidden max-h-[92vh] flex flex-col">
-        <div className="flex items-center justify-between px-5 py-4 bg-rose-600 text-white shrink-0">
+        <div
+          className={`flex items-center justify-between px-5 py-4 text-white shrink-0 transition-colors duration-75 ${
+            siren.strobeOn && siren.strobePhase ? 'bg-slate-950' : 'bg-rose-600'
+          }`}
+        >
           <div className="flex items-center gap-2">
             <ShieldAlert className="w-5 h-5" />
             <div>
               <h2 className="text-base font-bold leading-tight">Sentrya Emergency SOS</h2>
-              {voiceStatus.isListening && (
-                <p className="text-[11px] text-rose-100">
-                  Voice guard active · Listening for secret phrase
+              {siren.isActive ? (
+                <p className="text-[11px] text-rose-100 font-semibold">
+                  Distress beacon active · Tap Stop below anytime
                 </p>
+              ) : (
+                voiceStatus.isListening && (
+                  <p className="text-[11px] text-rose-100">
+                    Voice guard active · Listening for secret phrase
+                  </p>
+                )
               )}
             </div>
           </div>
           <button
             type="button"
             onClick={() => {
+              siren.stopAll();
               onClearVoiceTrigger?.();
               onClose();
             }}
@@ -247,6 +338,26 @@ export function SosModal({
             <X className="w-5 h-5" />
           </button>
         </div>
+
+        {siren.isActive && (
+          <div className="bg-slate-950 text-white px-4 py-2 flex items-center justify-between gap-2 shrink-0">
+            <span className="text-xs font-extrabold inline-flex items-center gap-1.5">
+              <Volume2 className="w-4 h-4 text-rose-400 animate-pulse" />
+              {siren.sirenOn && siren.strobeOn
+                ? 'Siren & Strobe Active'
+                : siren.sirenOn
+                  ? 'Emergency Siren Active'
+                  : 'Flashing Strobe Active'}
+            </span>
+            <button
+              type="button"
+              onClick={siren.stopAll}
+              className="rounded-lg bg-rose-600 hover:bg-rose-500 px-3 py-1 text-[11px] font-extrabold whitespace-nowrap"
+            >
+              STOP NOW
+            </button>
+          </div>
+        )}
 
         {/* Tab switcher */}
         <div className="grid grid-cols-2 border-b border-slate-100 dark:border-slate-800 shrink-0 bg-slate-50 dark:bg-slate-950/50 p-1.5 gap-1">
@@ -316,6 +427,58 @@ export function SosModal({
 
           {tab === 'sos' ? (
             <>
+              {/* Optional High-Decibel Siren & Flashing Strobe Distress Beacon */}
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 p-3.5 space-y-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                      <Volume2 className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
+                      <span>Audible Siren & Strobe Beacon</span>
+                    </h3>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Draw immediate attention nearby (off by default · flashing light warning)
+                    </p>
+                  </div>
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={siren.toggleSiren}
+                    className={`min-h-[38px] rounded-xl text-[11px] font-bold inline-flex items-center justify-center gap-1 border transition-colors ${
+                      siren.sirenOn
+                        ? 'bg-rose-600 text-white border-rose-600'
+                        : 'bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    {siren.sirenOn ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                    <span>{siren.sirenOn ? 'Stop Siren' : 'Siren'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={siren.toggleStrobe}
+                    className={`min-h-[38px] rounded-xl text-[11px] font-bold inline-flex items-center justify-center gap-1 border transition-colors ${
+                      siren.strobeOn
+                        ? 'bg-amber-500 text-slate-950 border-amber-500'
+                        : 'bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    <Zap className="w-3.5 h-3.5" />
+                    <span>{siren.strobeOn ? 'Stop Strobe' : 'Strobe'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={siren.toggleBoth}
+                    className={`min-h-[38px] rounded-xl text-[11px] font-extrabold inline-flex items-center justify-center gap-1 transition-colors ${
+                      siren.isActive
+                        ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-950'
+                        : 'bg-rose-600 hover:bg-rose-500 text-white'
+                    }`}
+                  >
+                    <span>{siren.isActive ? 'Stop All' : 'Activate Both'}</span>
+                  </button>
+                </div>
+              </div>
+
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
                   <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
@@ -403,30 +566,132 @@ export function SosModal({
 
                 {error && <p className="text-xs text-rose-600 dark:text-rose-400">{error}</p>}
 
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-3 gap-2">
                   <button
                     type="button"
                     onClick={() => void handleCopy()}
-                    className="min-h-[44px] rounded-xl bg-slate-900 dark:bg-emerald-500 hover:bg-slate-800 dark:hover:bg-emerald-400 text-white dark:text-slate-950 text-xs font-semibold flex items-center justify-center gap-1.5"
+                    className="min-h-[42px] rounded-xl bg-slate-900 dark:bg-emerald-500 hover:bg-slate-800 dark:hover:bg-emerald-400 text-white dark:text-slate-950 text-xs font-semibold flex items-center justify-center gap-1.5"
                   >
-                    {copied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-                    {copied ? 'Copied' : 'Copy SOS Message'}
+                    {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copied ? 'Copied' : 'Copy'}
                   </button>
                   <a
                     href={smsHref}
-                    className="min-h-[44px] rounded-xl border border-rose-300 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-200 text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-rose-100 dark:hover:bg-rose-900/50"
+                    className="min-h-[42px] rounded-xl border border-rose-300 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-200 text-xs font-bold flex items-center justify-center gap-1 hover:bg-rose-100 dark:hover:bg-rose-900/50 truncate px-2"
                   >
                     SMS {targetPhone ? targetName.split(' ')[0] : 'Now'}
                   </a>
+                  <a
+                    href={waHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="min-h-[42px] rounded-xl border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-200 text-xs font-bold flex items-center justify-center gap-1 hover:bg-emerald-100 dark:hover:bg-emerald-900/50"
+                  >
+                    <MessageCircle className="w-3.5 h-3.5" />
+                    WhatsApp
+                  </a>
                 </div>
 
-                {/* Encrypted Offline Audit & GPS Breadcrumb Export */}
+                {/* Trusted Safety Circle 1-Tap Dispatch */}
+                <TrustedCircleDispatch
+                  contacts={settings.trustedContacts ?? []}
+                  shareMessage={shareMessage}
+                  onOpenSettings={() => setTab('settings')}
+                />
+
+                {/* Scheduled Trip Arrival Check-In Timer */}
+                {onStartArrivalCheckin && (
+                  <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/70 p-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                        <Clock className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                        <span>Scheduled Arrival Check-In</span>
+                      </p>
+                      {arrivalCheckin && (
+                        <span
+                          className={`text-xs font-mono font-extrabold tabular-nums ${
+                            arrivalCheckin.escalated || remainingSec < 60
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : 'text-amber-600 dark:text-amber-400'
+                          }`}
+                        >
+                          {arrivalCheckin.escalated ? 'OVERDUE' : countdownText}
+                        </span>
+                      )}
+                    </div>
+
+                    {arrivalCheckin ? (
+                      <div className="space-y-2">
+                        <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                          {arrivalCheckin.escalated
+                            ? `Missed check-in for "${arrivalCheckin.label}". Auto-escalation fired for your Safety Circle.`
+                            : `Watching "${arrivalCheckin.label}". Confirm arrival before timer ends or Priority #1 is alerted.`}
+                        </p>
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => onCompleteArrivalCheckin?.()}
+                            className="min-h-[38px] rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold"
+                          >
+                            I’ve Arrived Safely
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onCancelArrivalCheckin?.()}
+                            className="min-h-[38px] rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200"
+                          >
+                            Cancel Timer
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            value={checkinLabel}
+                            onChange={(e) => setCheckinLabel(e.target.value)}
+                            placeholder="Trip note (e.g. Home from VI)"
+                            className="flex-1 min-w-0 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs text-slate-900 dark:text-white"
+                          />
+                          <select
+                            value={checkinMinutes}
+                            onChange={(e) => setCheckinMinutes(Number(e.target.value))}
+                            className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs font-semibold text-slate-900 dark:text-white shrink-0"
+                          >
+                            <option value={1}>1 min (Test)</option>
+                            <option value={15}>15 min</option>
+                            <option value={30}>30 min</option>
+                            <option value={45}>45 min</option>
+                            <option value={60}>60 min</option>
+                            <option value={120}>2 hrs</option>
+                          </select>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onStartArrivalCheckin(
+                              checkinMinutes,
+                              checkinLabel.trim() || `Trip to ${selectedState === 'All Nigeria' ? 'destination' : selectedState}`,
+                            );
+                            setCheckinLabel('');
+                          }}
+                          className="w-full min-h-[36px] rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold"
+                        >
+                          Start Auto-Escalating Check-In Timer
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Encrypted Offline Audit & GPS Breadcrumb Export + Decrypt/Replay */}
                 <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/70 p-3.5 space-y-2.5">
                   <div className="flex items-start justify-between gap-2">
                     <div className="space-y-0.5 min-w-0">
                       <p className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                         <Lock className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                        <span>Export Encrypted GPS & Audit Logs</span>
+                        <span>Encrypted GPS & Audit Logs</span>
                       </p>
                       <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                         {offlineTrailCount} GPS pts · {totalEncryptedLogs} encrypted logs
@@ -452,15 +717,25 @@ export function SosModal({
                     />
                   )}
 
-                  <button
-                    type="button"
-                    disabled={exporting}
-                    onClick={() => void handleExportEncryptedAudit()}
-                    className="w-full min-h-[40px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-60 text-xs font-bold text-slate-900 dark:text-white inline-flex items-center justify-center gap-2 transition-colors"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>{exporting ? 'Encrypting Export…' : 'Download Encrypted JSON'}</span>
-                  </button>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={exporting}
+                      onClick={() => void handleExportEncryptedAudit()}
+                      className="min-h-[40px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-60 text-xs font-bold text-slate-900 dark:text-white inline-flex items-center justify-center gap-1.5 transition-colors"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>{exporting ? 'Encrypting…' : 'Export JSON'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDecryptOpen(true)}
+                      className="min-h-[40px] rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/35 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 text-xs font-bold text-emerald-800 dark:text-emerald-200 inline-flex items-center justify-center gap-1.5 transition-colors"
+                    >
+                      <FileKey2 className="w-3.5 h-3.5" />
+                      <span>Decrypt & Replay</span>
+                    </button>
+                  </div>
 
                   {exportNotice && (
                     <p className="text-[11px] text-emerald-700 dark:text-emerald-300 leading-snug break-all">
@@ -472,6 +747,12 @@ export function SosModal({
             </>
           ) : (
             <div className="space-y-4">
+              {/* 0. Trusted Safety Circle (Priority-ordered up to 5 contacts) */}
+              <TrustedCircleEditor
+                contacts={settings.trustedContacts ?? []}
+                onChange={handleTrustedContactsChange}
+              />
+
               {/* 1. Secret Voice Phrase Trigger */}
               <section className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3">
                 <div className="flex items-start justify-between gap-2">
@@ -517,32 +798,49 @@ export function SosModal({
                   />
                 </div>
 
-                {/* Trusted SMS Contact for Immediate Voice & Offline Alerts */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
-                  <label className="space-y-1">
+                {/* Matching Sensitivity & Safe Test Mode */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
                     <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
-                      Emergency Contact Name
+                      Phrase Sensitivity
                     </span>
-                    <input
-                      type="text"
-                      value={settings.emergencyContactName}
-                      onChange={(e) => onUpdateSettings({ emergencyContactName: e.target.value })}
-                      placeholder="e.g. Ada (Sister)"
-                      className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-slate-100"
-                    />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
-                      SMS Phone Number
-                    </span>
-                    <input
-                      type="tel"
-                      value={settings.emergencyContactPhone}
-                      onChange={(e) => onUpdateSettings({ emergencyContactPhone: e.target.value })}
-                      placeholder="+234 803 000 0000"
-                      className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100"
-                    />
-                  </label>
+                    <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-800 p-0.5 gap-0.5">
+                      {(['strict', 'balanced', 'sensitive'] as const).map((level) => (
+                        <button
+                          key={level}
+                          type="button"
+                          onClick={() => onUpdateSettings({ voiceSensitivity: level })}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold capitalize transition-colors ${
+                            (settings.voiceSensitivity ?? 'balanced') === level
+                              ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                              : 'text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          {level}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                    Strict: exact final match · Balanced: fast substring · Sensitive: fuzzy word match for noisy roads.
+                  </p>
+                  {onToggleVoiceTestMode && (
+                    <label className="flex items-center justify-between gap-2 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 px-3 py-2 text-xs text-amber-900 dark:text-amber-200 cursor-pointer">
+                      <span>Safe Test Mode (detect phrase without sending SOS)</span>
+                      <input
+                        type="checkbox"
+                        checked={voiceTestMode}
+                        onChange={(e) => onToggleVoiceTestMode(e.target.checked)}
+                        className="rounded border-amber-400 text-amber-600 focus:ring-amber-500"
+                      />
+                    </label>
+                  )}
+                  {voiceTestMode && voiceStatus.lastTestMatch && (
+                    <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                      Test match detected at{' '}
+                      {new Date(voiceStatus.lastTestMatch.at).toLocaleTimeString()} (“{voiceStatus.lastTestMatch.transcript}”) — no SOS sent.
+                    </p>
+                  )}
                 </div>
 
                 <div className="space-y-2 pt-1">
@@ -573,6 +871,17 @@ export function SosModal({
                     />
                     <span>Keep live hardware GPS recording active even offline</span>
                   </label>
+                  <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={settings.autoEscalateOnMissedCheckin ?? true}
+                      onChange={(e) =>
+                        onUpdateSettings({ autoEscalateOnMissedCheckin: e.target.checked })
+                      }
+                      className="rounded border-slate-300 text-amber-600 focus:ring-amber-500"
+                    />
+                    <span>Auto-escalate to Priority #1 contact if arrival check-in expires</span>
+                  </label>
                 </div>
 
                 {voiceStatus.error && (
@@ -589,7 +898,7 @@ export function SosModal({
                   {voiceStatus.wakeLockActive
                     ? 'Screen Wake Lock is active so hands-free listening stays ready. '
                     : ''}
-                  Tip: Hardware GPS keeps tracking with zero internet and saves breadcrumbs to sync once signal returns. Web browsers open your native SMS app pre-filled (carriers prohibit silent background SMS from web apps).
+                  Tip: Hardware GPS keeps tracking with zero internet and saves breadcrumbs to sync once signal returns.
                 </p>
               </section>
 
@@ -734,8 +1043,9 @@ export function SosModal({
                   </span>
                 </div>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                  Alerts, emergency lines, offline SMS sharing, and incident reporting work even without data. Reports queued offline upload automatically once signal returns.
-                  {pendingOfflineCount > 0 ? ` (${pendingOfflineCount} report(s) queued to sync.)` : ''}
+                  Cached alerts, click-to-call (112/122/767), encrypted local logs, and incident queueing work offline and sync when signal returns.
+                  {pendingOfflineCount > 0 ? ` (${pendingOfflineCount} report(s) queued to sync.)` : ''}{' '}
+                  Browser limit: live GPS, voice detection, and check-in escalation run only while Sentrya stays open; SMS opens your native app for you to tap Send. True background tracking and silent SMS require a future native/Capacitor app.
                 </p>
                 <PWAInstallButton />
               </section>
@@ -743,6 +1053,14 @@ export function SosModal({
           )}
         </div>
       </div>
+      <AuditDecryptModal
+        isOpen={decryptOpen}
+        onClose={() => setDecryptOpen(false)}
+        onReplayOnMap={(trail, label) => {
+          onReplayAuditTrail?.(trail, label);
+          onClose();
+        }}
+      />
     </div>
   );
 }

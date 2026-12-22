@@ -98,6 +98,20 @@ export function sanitizePhoneForSms(phone: string): string {
   return phone.replace(/[^\d+]/g, '');
 }
 
+export interface TrustedContact {
+  id: string;
+  name: string;
+  phone: string;
+  relationship: string;
+  priority: number;
+}
+
+export function sortTrustedContactsByPriority(contacts: TrustedContact[]): TrustedContact[] {
+  return [...contacts]
+    .sort((a, b) => a.priority - b.priority)
+    .map((c, idx) => ({ ...c, priority: idx + 1 }));
+}
+
 export function buildSmsHref(phone: string, body: string): string {
   const cleanPhone = sanitizePhoneForSms(phone);
   const encodedBody = encodeURIComponent(body);
@@ -106,6 +120,36 @@ export function buildSmsHref(phone: string, body: string): string {
     typeof navigator !== 'undefined' && /iPad|iPhone|iPod/i.test(navigator.userAgent || '');
   const sep = isIos && cleanPhone ? '&' : '?';
   return cleanPhone ? `sms:${cleanPhone}${sep}body=${encodedBody}` : `sms:?body=${encodedBody}`;
+}
+
+export function buildBulkSmsHref(phones: string[], body: string): string {
+  const seen = new Set<string>();
+  const cleaned = phones
+    .map((p) => sanitizePhoneForSms(p))
+    .filter((p) => {
+      if (!p || seen.has(p)) return false;
+      seen.add(p);
+      return true;
+    });
+  if (cleaned.length === 0) return buildSmsHref('', body);
+  if (cleaned.length === 1) return buildSmsHref(cleaned[0], body);
+  const encodedBody = encodeURIComponent(body);
+  const isIos =
+    typeof navigator !== 'undefined' && /iPad|iPhone|iPod/i.test(navigator.userAgent || '');
+  // iOS supports sms:/open?addresses=a,b&body=... or sms:a,b&body=...; Android uses comma + ?body=
+  if (isIos) {
+    return `sms:/open?addresses=${cleaned.join(',')}&body=${encodedBody}`;
+  }
+  return `sms:${cleaned.join(',')}?body=${encodedBody}`;
+}
+
+export function buildWhatsAppHref(phone: string, body: string): string {
+  const digitsOnly = phone.replace(/[^\d]/g, '');
+  const normalized = digitsOnly.startsWith('0') && digitsOnly.length === 11
+    ? `234${digitsOnly.slice(1)}`
+    : digitsOnly;
+  const encodedBody = encodeURIComponent(body);
+  return normalized ? `https://wa.me/${normalized}?text=${encodedBody}` : `https://wa.me/?text=${encodedBody}`;
 }
 
 export function composeEmergencySms(options: {
@@ -392,7 +436,11 @@ export interface EncryptedAuditExportFile {
   ciphertext: string;
 }
 
-async function deriveKeyFromPassphrase(passphrase: string, salt: Uint8Array): Promise<CryptoKey> {
+async function deriveKeyFromPassphrase(
+  passphrase: string,
+  salt: Uint8Array,
+  usages: KeyUsage[] = ['encrypt', 'decrypt'],
+): Promise<CryptoKey> {
   const enc = new TextEncoder().encode(passphrase);
   const baseKey = await window.crypto.subtle.importKey('raw', enc, 'PBKDF2', false, ['deriveKey']);
   const saltBuf = salt.buffer.slice(salt.byteOffset, salt.byteOffset + salt.byteLength) as ArrayBuffer;
@@ -406,7 +454,7 @@ async function deriveKeyFromPassphrase(passphrase: string, salt: Uint8Array): Pr
     baseKey,
     { name: 'AES-GCM', length: 256 },
     false,
-    ['encrypt'],
+    usages,
   );
 }
 
@@ -445,7 +493,7 @@ export async function buildEncryptedAuditExport(options?: {
     if (passphrase.length >= 6) {
       const salt = window.crypto.getRandomValues(new Uint8Array(16));
       saltB64 = bytesToBase64(salt);
-      key = await deriveKeyFromPassphrase(passphrase, salt);
+      key = await deriveKeyFromPassphrase(passphrase, salt, ['encrypt']);
       keyDerivation = 'PBKDF2-SHA256-150000';
     } else {
       key = await getOrCreateDeviceKey();
@@ -511,6 +559,131 @@ export async function downloadEncryptedAuditExport(options?: {
     stats: fileData.stats,
     algorithm: fileData.encryption.algorithm,
     keyDerivation: fileData.encryption.keyDerivation,
+  };
+}
+
+export interface DecryptedAuditContents {
+  app: string;
+  exportedAt: string;
+  travelerLabel: string;
+  algorithm: EncryptedAuditExportFile['encryption']['algorithm'];
+  keyDerivation: EncryptedAuditExportFile['encryption']['keyDerivation'];
+  lastKnownGps: OfflineGpsPoint | null;
+  gpsTrail: OfflineGpsPoint[];
+  encryptedBreadcrumbs: EncryptedEmergencyBreadcrumb[];
+  decodedBreadcrumbs: Array<{ id: string; payload: EmergencyBreadcrumbPayload }>;
+  pendingOfflinePings: PendingOfflinePing[];
+}
+
+export async function decryptAuditExportFile(
+  rawFile: unknown,
+  passphrase?: string,
+): Promise<DecryptedAuditContents> {
+  if (!rawFile || typeof rawFile !== 'object') {
+    throw new Error('Invalid JSON file. Expected a Sentrya encrypted audit export.');
+  }
+  const file = rawFile as Partial<EncryptedAuditExportFile>;
+  if (file.format !== 'sentrya-encrypted-audit-v1' || !file.encryption || typeof file.ciphertext !== 'string') {
+    throw new Error('Unsupported file format. Please select a sentrya-encrypted-audit-v1 JSON file.');
+  }
+
+  let plainBytes: Uint8Array;
+  const { algorithm, keyDerivation, iv, salt } = file.encryption;
+
+  if (algorithm === 'AES-GCM-256') {
+    if (typeof window === 'undefined' || !window.crypto?.subtle) {
+      throw new Error('Web Crypto decryption is unavailable in this browser.');
+    }
+    let key: CryptoKey | null = null;
+    if (keyDerivation === 'PBKDF2-SHA256-150000') {
+      const pw = passphrase?.trim() ?? '';
+      if (!pw) {
+        throw new Error('This file is passphrase-protected. Enter the export passphrase to decrypt.');
+      }
+      if (!salt) {
+        throw new Error('Missing encryption salt in file header.');
+      }
+      key = await deriveKeyFromPassphrase(pw, base64ToBytes(salt), ['decrypt']);
+    } else if (keyDerivation === 'device-aes-key') {
+      key = await getOrCreateDeviceKey();
+      if (!key) {
+        throw new Error('No local device key found on this browser to unlock this export.');
+      }
+    } else {
+      throw new Error('Unsupported key derivation mode in export file.');
+    }
+
+    try {
+      const ivBytes = base64ToBytes(iv);
+      const cipherBytes = base64ToBytes(file.ciphertext);
+      const ivBuf = ivBytes.buffer.slice(ivBytes.byteOffset, ivBytes.byteOffset + ivBytes.byteLength) as ArrayBuffer;
+      const cipherBuf = cipherBytes.buffer.slice(
+        cipherBytes.byteOffset,
+        cipherBytes.byteOffset + cipherBytes.byteLength,
+      ) as ArrayBuffer;
+      const plainBuf = await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv: ivBuf }, key, cipherBuf);
+      plainBytes = new Uint8Array(plainBuf);
+    } catch {
+      throw new Error(
+        keyDerivation === 'PBKDF2-SHA256-150000'
+          ? 'Incorrect passphrase or corrupted export file.'
+          : 'Unable to decrypt with this device key. Exports without a passphrase can only be unlocked on the same device.',
+      );
+    }
+  } else {
+    plainBytes = base64ToBytes(file.ciphertext);
+  }
+
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(plainBytes)) as Record<string, unknown>;
+  } catch {
+    throw new Error('Decrypted payload could not be parsed as valid JSON.');
+  }
+
+  const gpsTrail = Array.isArray(parsed.gpsTrail) ? (parsed.gpsTrail as OfflineGpsPoint[]) : [];
+  const encryptedBreadcrumbs = Array.isArray(parsed.encryptedBreadcrumbs)
+    ? (parsed.encryptedBreadcrumbs as EncryptedEmergencyBreadcrumb[])
+    : [];
+  const pendingOfflinePings = Array.isArray(parsed.pendingOfflinePings)
+    ? (parsed.pendingOfflinePings as PendingOfflinePing[])
+    : [];
+
+  // Attempt best-effort decryption of nested emergency breadcrumb records using this device's key
+  const decodedBreadcrumbs: Array<{ id: string; payload: EmergencyBreadcrumbPayload }> = [];
+  const deviceKey = await getOrCreateDeviceKey();
+  for (const item of encryptedBreadcrumbs) {
+    try {
+      let itemBytes: Uint8Array;
+      if (item.alg === 'AES-GCM-256') {
+        if (!deviceKey) continue;
+        const ivB = base64ToBytes(item.iv);
+        const cB = base64ToBytes(item.ciphertext);
+        const ivAB = ivB.buffer.slice(ivB.byteOffset, ivB.byteOffset + ivB.byteLength) as ArrayBuffer;
+        const cAB = cB.buffer.slice(cB.byteOffset, cB.byteOffset + cB.byteLength) as ArrayBuffer;
+        const plain = await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv: ivAB }, deviceKey, cAB);
+        itemBytes = new Uint8Array(plain);
+      } else {
+        itemBytes = base64ToBytes(item.ciphertext);
+      }
+      const payload = JSON.parse(new TextDecoder().decode(itemBytes)) as EmergencyBreadcrumbPayload;
+      decodedBreadcrumbs.push({ id: item.id, payload });
+    } catch {
+      // nested entry locked to original device key; still listed as encrypted metadata
+    }
+  }
+
+  return {
+    app: typeof parsed.app === 'string' ? parsed.app : 'SENTRYA',
+    exportedAt: typeof parsed.exportedAt === 'string' ? parsed.exportedAt : file.exportedAt || new Date().toISOString(),
+    travelerLabel: typeof parsed.travelerLabel === 'string' ? parsed.travelerLabel : 'Sentrya Traveler',
+    algorithm,
+    keyDerivation,
+    lastKnownGps: (parsed.lastKnownGps as OfflineGpsPoint | null) ?? null,
+    gpsTrail,
+    encryptedBreadcrumbs,
+    decodedBreadcrumbs,
+    pendingOfflinePings,
   };
 }
 

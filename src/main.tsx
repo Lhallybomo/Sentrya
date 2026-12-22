@@ -4,7 +4,23 @@ import App from './App.tsx';
 import './index.css';
 
 if ('serviceWorker' in navigator) {
-  registerSW({ immediate: true });
+  registerSW({
+    immediate: true,
+    onOfflineReady() {
+      window.dispatchEvent(new CustomEvent('sentrya-sw-offline-ready'));
+    },
+    onNeedRefresh() {
+      window.dispatchEvent(new CustomEvent('sentrya-sw-update-available'));
+    },
+    onRegisteredSW(_swUrl, registration) {
+      if (!registration) return;
+      window.setInterval(() => {
+        if (navigator.onLine) {
+          void registration.update().catch(() => {});
+        }
+      }, 60 * 60 * 1000);
+    },
+  });
 }
 
 // Tier 1 Google Maps quota/auth failure listener (dispatches event for App banner)
